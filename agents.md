@@ -1,0 +1,3 @@
+# Workspace Tooling Rules
+- Always prioritize CodeGraph MCP tools (`codegraph_explore`, `codegraph_node`, `impact`, `callers`, `callees`) for symbol lookup, call-path tracing, and dependency analysis before falling back to manual file reads or grep.
+- Before modifying any shared function signature, data schema, or model class, run an impact/callers check via CodeGraph to identify all affected files.

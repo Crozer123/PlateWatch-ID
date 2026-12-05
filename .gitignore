@@ -1,0 +1,9 @@
+.codegraph/
+__pycache__/
+*.py[cod]
+.platewatch_secret
+.env
+*.db
+*.db-shm
+*.db-wal
+snapshots/
