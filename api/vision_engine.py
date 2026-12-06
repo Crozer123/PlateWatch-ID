@@ -271,6 +271,7 @@ class VisionEngine:
     YUNET_LOW_SCORE = 0.35
     YOLO_PREDICT_CONF = 0.40
     YOLO_ACCEPT_CONF = 0.55
+    YOLO_ROI_CONF = 0.50
     YOLO_MASKED_CONF = 0.65
     MIN_FACE_SIZE_PX = 20
     MIN_FACE_ASPECT = 0.45
@@ -573,6 +574,45 @@ class VisionEngine:
 
         return best_row
 
+    def _verify_yunet_box_with_yolo_roi(
+        self,
+        work_img: np.ndarray,
+        yunet_box: tuple[float, float, float, float],
+        face_yolo: YOLO,
+    ) -> Optional[float]:
+        """
+        Verifikasi simetris tahap-2: saat YuNet mendeteksi kandidat tetapi YOLO26n full-frame tidak,
+        uji ulang crop ROI (+45% padding) dengan YOLO26n. Menolak pareidolia lampu/gril/bodi motor,
+        namun tetap menyelamatkan wajah manusia asli yang kecil atau jauh.
+        """
+        h, w = work_img.shape[:2]
+        x1, y1, x2, y2 = yunet_box
+        bw, bh = x2 - x1, y2 - y1
+        pad_x = 0.45 * bw
+        pad_y = 0.45 * bh
+        rx1 = max(0, int(round(x1 - pad_x)))
+        ry1 = max(0, int(round(y1 - pad_y)))
+        rx2 = min(w, int(round(x2 + pad_x)))
+        ry2 = min(h, int(round(y2 + pad_y)))
+        if (rx2 - rx1) < 24 or (ry2 - ry1) < 24:
+            return None
+
+        roi = work_img[ry1:ry2, rx1:rx2]
+        preds = face_yolo.predict(roi, conf=self.YOLO_ROI_CONF, imgsz=640, verbose=False)[0]
+        best_conf: Optional[float] = None
+        for box in preds.boxes:
+            cls_id = int(box.cls[0])
+            cls_name = str(face_yolo.names.get(cls_id, "")).lower()
+            if "face" not in cls_name and "wajah" not in cls_name:
+                continue
+            conf = float(box.conf[0])
+            bx1, by1, bx2, by2 = (float(v) for v in box.xyxy[0].tolist())
+            mapped_box = (rx1 + bx1, ry1 + by1, rx1 + bx2, ry1 + by2)
+            if _standard_iou(yunet_box, mapped_box) >= self.ROI_MATCH_IOU:
+                if best_conf is None or conf > best_conf:
+                    best_conf = conf
+        return best_conf
+
     def _detect_faces_internal(
         self, img_bgr: np.ndarray
     ) -> tuple[np.ndarray, list[dict[str, Any]], list[tuple[float, float, float, float]], Optional[np.ndarray], bool]:
@@ -716,20 +756,22 @@ class VisionEngine:
                     score = max(conf, float(matched_row[14]))
                     verified_candidates.append((area, score, tight, matched_row))
 
-            # 2. Fallback ke YuNet utama tervalidasi landmark jika YOLO26n belum mendeteksi
+            # 2. Fallback ke YuNet utama hanya bila YOLO26n tidak tersedia ATAU YOLO26n ROI mengonfirmasi wajah
             if not verified_candidates and not obscured_face and valid_yunet_rows:
                 for row in valid_yunet_rows:
                     if self._is_lower_face_covered(work_img, row):
                         obscured_face = True
                         continue
                     fx, fy, fw, fh = float(row[0]), float(row[1]), float(row[2]), float(row[3])
-                    score = float(row[14])
-                    tight = tighten_face_bbox((fx, fy, fx + fw, fy + fh), row[4:14], w, h, min_size_px=16) or (
-                        max(0.0, fx),
-                        max(0.0, fy),
-                        min(float(w), fx + fw),
-                        min(float(h), fy + fh),
-                    )
+                    ybox = (max(0.0, fx), max(0.0, fy), min(float(w), fx + fw), min(float(h), fy + fh))
+                    yolo_roi_conf: Optional[float] = None
+                    if face_yolo is not None and self.yolo_has_face_class:
+                        yolo_roi_conf = self._verify_yunet_box_with_yolo_roi(work_img, ybox, face_yolo)
+                        if yolo_roi_conf is None:
+                            # Tolak pareidolia YuNet pada lampu depan/gril motor saat YOLO26n tidak melihat wajah
+                            continue
+                    score = max(float(row[14]), yolo_roi_conf or 0.0)
+                    tight = tighten_face_bbox(ybox, row[4:14], w, h, min_size_px=16) or ybox
                     tx1, ty1, tx2, ty2 = tight
                     area = (tx2 - tx1) * (ty2 - ty1)
                     verified_candidates.append((area, score, tight, row))

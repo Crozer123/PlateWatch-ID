@@ -363,6 +363,20 @@ class FaceAntiBypassLogicTests(unittest.TestCase):
         self.assertIsNotNone(emb_ok)
         self.assertEqual(len(emb_ok), 128)
 
+    def test_12_yunet_headlight_pareidolia_rejected_when_yolo_disagrees(self):
+        """Pareidolia YuNet (mis. lampu/gril depan Honda Beat score=0.83) WAJIB ditolak jika YOLO26n menolak."""
+        img = np.full((480, 640, 3), (40, 40, 180), dtype=np.uint8)
+        fake_headlight_row = _make_valid_yunet_row(180, 120, 140, 160, score=0.83)
+        eng = self._build_stub_engine(
+            yolo_boxes=[],
+            yunet_rows=[fake_headlight_row],
+            yunet_roi_rows=[],
+        )
+        _, boxes_out, _, best_row, obscured = eng._detect_faces_internal(img)
+        self.assertEqual(boxes_out, [])
+        self.assertIsNone(best_row)
+        self.assertFalse(obscured)
+
 
 class RealOnnxModelsAdversarialTests(unittest.TestCase):
     """Uji langsung dengan model asli (face_best.onnx + YuNet + SFace + EasyOCR)."""
