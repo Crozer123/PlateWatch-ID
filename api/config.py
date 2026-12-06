@@ -26,8 +26,6 @@ if not FACE_YOLO_PATH.exists() and (MODELS_DIR / "best.pt").exists():
 PLATE_YOLO_PATH = MODELS_DIR / "plate_best.pt"
 if not PLATE_YOLO_PATH.exists() and (MODELS_DIR / "plate_best.onnx").exists():
     PLATE_YOLO_PATH = MODELS_DIR / "plate_best.onnx"
-if not PLATE_YOLO_PATH.exists() and (MODELS_DIR / "best.pt").exists():
-    PLATE_YOLO_PATH = MODELS_DIR / "best.pt"
 
 YUNET_PATH = MODELS_DIR / "face_detection_yunet_2023mar.onnx"
 SFACE_PATH = MODELS_DIR / "face_recognition_sface_2021dec.onnx"
