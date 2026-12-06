@@ -47,13 +47,19 @@ def _enhance_plate(plate_img: np.ndarray) -> np.ndarray:
 
     blur_score = float(cv2.Laplacian(inner, cv2.CV_64F).var())
     brightness = float(np.mean(inner))
+    med_brightness = float(np.median(inner))
     is_blur = blur_score < 160.0
-    is_dark = brightness < 120.0
+    # Plat hitam (teks putih di latar gelap) memiliki median rendah; jika langsung di-MORPH_CLOSE
+    # lalu dibagi bg, teks putihnya ikut terhapus. Balik dulu menjadi gelap-di-terang.
+    is_black_plate = med_brightness < 115.0
+    is_dark = (not is_black_plate) and (brightness < 120.0)
 
-    h_denoise = 6 if (is_blur or is_dark) else 3
+    h_denoise = 6 if (is_blur or is_dark or is_black_plate) else 3
     clean = cv2.fastNlMeansDenoising(gray, None, h=h_denoise, templateWindowSize=7, searchWindowSize=21)
 
-    if is_dark:
+    if is_black_plate:
+        clean = 255 - clean
+    elif is_dark:
         lut = np.array([((i / 255.0) ** 0.72) * 255 for i in range(256)], dtype=np.uint8)
         clean = cv2.LUT(clean, lut)
 
@@ -252,11 +258,21 @@ class PlateResNetOCR:
             return "", 0.0
 
         h_img, w_img = img.shape[:2]
+        med_y1 = int(np.median([b[1] for b in char_boxes]))
+        med_y2 = int(np.median([b[1] + b[3] for b in char_boxes]))
+        med_h = float(np.median([b[3] for b in char_boxes]))
+
         chars: list[str] = []
         confs: list[float] = []
         for x, y, w, h in char_boxes:
-            pad = max(2, int(round(0.06 * h)))
-            crop = img[max(0, y - pad):min(h_img, y + h + pad), max(0, x - pad):min(w_img, x + w + pad)]
+            y1, y2 = y, y + h
+            # Jika ada bagian karakter terputus (mis. garis atas angka '5'), sejajarkan
+            # rentang vertikalnya ke tinggi median baris agar bagian yang terpisah ikut terbaca.
+            if med_h > 0 and h < 0.80 * med_h:
+                y1 = min(y1, med_y1)
+                y2 = max(y2, med_y2)
+            pad = max(2, int(round(0.06 * (y2 - y1))))
+            crop = img[max(0, y1 - pad):min(h_img, y2 + pad), max(0, x - pad):min(w_img, x + w + pad)]
             if crop.size == 0:
                 continue
             blob = self._preprocess_char(crop, is_bright_text=is_bright_text)
@@ -271,27 +287,116 @@ class PlateResNetOCR:
             return "", 0.0
         return "".join(chars), float(np.mean(confs))
 
+    @staticmethod
+    def _deskew_if_tilted(plate_img: np.ndarray) -> np.ndarray:
+        """Straighten a mildly tilted plate crop (+/- 1.8..18 deg) using main-row character centers."""
+        work = _upscale_to_height(plate_img, target_h=160)
+        char_boxes, _, _, _, _ = segment_plate(work, roi_top_ratio=0.75)
+        if len(char_boxes) < 4:
+            return plate_img
+        xs = np.array([b[0] + b[2] / 2.0 for b in char_boxes], dtype=np.float32)
+        ys = np.array([b[1] + b[3] / 2.0 for b in char_boxes], dtype=np.float32)
+        if float(xs.max() - xs.min()) < 40.0:
+            return plate_img
+        slope = float(np.polyfit(xs, ys, 1)[0])
+        angle_deg = float(np.degrees(np.arctan(slope)))
+        if not (1.8 <= abs(angle_deg) <= 18.0):
+            return plate_img
+        h, w = plate_img.shape[:2]
+        M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
+        return cv2.warpAffine(plate_img, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
     def read_plate_crop(self, plate_img: np.ndarray) -> tuple[Optional[str], float]:
         if plate_img is None or plate_img.size == 0:
             return None, 0.0
+
+        candidates = [plate_img]
+        deskewed = self._deskew_if_tilted(plate_img)
+        if deskewed is not plate_img:
+            candidates.append(deskewed)
 
         best_text = ""
         best_conf = 0.0
         best_score = -1.0
 
-        for cand_img in (_enhance_plate(plate_img), plate_img):
-            work = _upscale_to_height(cand_img, target_h=160)
-            char_boxes, _, _, _, is_bright_text = segment_plate(work, roi_top_ratio=0.72)
-            text, conf = self._classify_chars(work, char_boxes, is_bright_text)
-            n = len(char_boxes)
-            len_bonus = 0.25 if 4 <= n <= 9 else (-0.2 if n < 3 else 0.0)
-            score = conf + len_bonus if text else -1.0
-            if score > best_score:
-                best_score = score
-                best_text = text
-                best_conf = conf
+        for src_img in candidates:
+            for cand_img in (_enhance_plate(src_img), src_img):
+                work = _upscale_to_height(cand_img, target_h=160)
+                char_boxes, _, _, _, is_bright_text = segment_plate(work, roi_top_ratio=0.72)
+                text, conf = self._classify_chars(work, char_boxes, is_bright_text)
+                n = len(char_boxes)
+                len_bonus = 0.25 if 4 <= n <= 9 else (-0.2 if n < 3 else 0.0)
+                score = conf + len_bonus if text else -1.0
+                if score > best_score:
+                    best_score = score
+                    best_text = text
+                    best_conf = conf
 
         return (best_text or None), best_conf
+
+    @staticmethod
+    def _propose_char_row_boxes(enhanced_gray: np.ndarray, W: int, H: int) -> list[tuple[float, tuple[int, int, int, int]]]:
+        """
+        Directly group character-sized strokes along tilted rows (using top-hat for black plates
+        and black-hat for white plates) so plates mounted on matching dark/bright bodies aren't lost
+        when morphological closing merges with surrounding vehicle trim.
+        """
+        proposals: list[tuple[float, tuple[int, int, int, int]]] = []
+        k_size = max(19, (min(W, H) // 24) | 1)
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k_size, k_size))
+        min_area = max(60, int(0.00018 * W * H))
+
+        for op in (cv2.MORPH_TOPHAT, cv2.MORPH_BLACKHAT):
+            resp = cv2.morphologyEx(enhanced_gray, op, kernel)
+            _, mask = cv2.threshold(resp, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            num_labels, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+            cands: list[tuple[int, int, int, int]] = []
+            for i in range(1, num_labels):
+                x, y, w, h, area = stats[i]
+                if (
+                    16 <= h <= 0.22 * H
+                    and 4 <= w <= 0.20 * W
+                    and 0.85 <= h / float(max(1, w)) <= 6.0
+                    and area >= min_area
+                ):
+                    cands.append((int(x), int(y), int(w), int(h)))
+            if len(cands) < 4:
+                continue
+
+            for ax, ay, aw, ah in cands:
+                acx, acy = ax + aw / 2.0, ay + ah / 2.0
+                row = [
+                    b for b in cands
+                    if abs((b[1] + b[3] / 2.0) - acy) <= 0.45 * ah + 0.18 * abs((b[0] + b[2] / 2.0) - acx)
+                    and 0.52 * ah <= b[3] <= 1.85 * ah
+                ]
+                if len(row) < 4:
+                    continue
+                rx1 = min(b[0] for b in row)
+                ry1 = min(b[1] for b in row)
+                rx2 = max(b[0] + b[2] for b in row)
+                ry2 = max(b[1] + b[3] for b in row)
+                rw, rh = rx2 - rx1, ry2 - ry1
+                if rw < max(80, int(0.18 * W)):
+                    continue
+                med_h = float(np.median([b[3] for b in row]))
+                pad_x = max(12, int(round(rw * 0.08)))
+                pad_top = max(10, int(round(med_h * 0.30)))
+                pad_bot = max(14, int(round(med_h * 0.85)))
+                bx1 = max(0, rx1 - pad_x)
+                by1 = max(0, ry1 - pad_top)
+                bx2 = min(W, rx2 + pad_x)
+                by2 = min(H, ry2 + pad_bot)
+                bw, bh = bx2 - bx1, by2 - by1
+                aspect = bw / float(bh + 1e-5)
+                area_ratio = (bw * bh) / float(max(1, W * H))
+                if 1.4 <= aspect <= 5.8 and 0.004 <= area_ratio <= 0.45:
+                    cx, cy = bx1 + bw / 2.0, by1 + bh / 2.0
+                    dist_center = abs(cx - W / 2.0) / float(W)
+                    prior = (min(len(row), 9) * 0.12 + min(area_ratio, 0.20)) * (1.2 - dist_center) * (1.2 if cy > H * 0.30 else 0.7)
+                    proposals.append((prior, (bx1, by1, bw, bh)))
+
+        return proposals
 
     def detect_plate_box(
         self,
@@ -302,6 +407,31 @@ class PlateResNetOCR:
             return None
 
         H, W = img_bgr.shape[:2]
+
+        # Step 1: Cek jika input sudah berupa close-up plat penuh (putih maupun hitam).
+        if (W / float(max(1, H))) >= 1.45:
+            probe = _upscale_to_height(img_bgr, target_h=160)
+            p_boxes, p_main_box, p_has_date, p_date_box, _ = segment_plate(probe, roi_top_ratio=0.72)
+            if len(p_boxes) >= 4:
+                pH, pW = probe.shape[:2]
+                span_w = (max(b[0] + b[2] for b in p_boxes) - min(b[0] for b in p_boxes)) / float(pW)
+                mean_h = float(np.mean([b[3] for b in p_boxes])) / float(pH)
+                if span_w >= 0.45 and mean_h >= 0.22:
+                    if p_has_date and p_main_box is not None and pH > 0:
+                        scale_y = H / float(pH)
+                        main_y1 = int(round(p_main_box[1] * scale_y))
+                        main_y2 = int(round(p_main_box[3] * scale_y))
+                        main_h = max(1, main_y2 - main_y1)
+                        top_y = max(0, main_y1 - max(6, int(round(main_h * 0.28))))
+                        if p_date_box is not None:
+                            date_y1 = int(round(p_date_box[1] * scale_y))
+                            bot_y = min(H, (main_y2 + date_y1) // 2) if date_y1 > main_y2 else min(H, main_y2 + max(4, int(round(main_h * 0.15))))
+                        else:
+                            bot_y = min(H, main_y2 + max(4, int(round(main_h * 0.18))))
+                        if bot_y - top_y >= max(12, int(H * 0.30)):
+                            return (0, top_y, W, bot_y)
+                    return (0, 0, W, H)
+
         gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if len(img_bgr.shape) == 3 else img_bgr.copy()
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         enhanced = clahe.apply(gray)
@@ -315,16 +445,48 @@ class PlateResNetOCR:
         mask_edge = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (21, 7)))
         mask_edge = cv2.dilate(mask_edge, np.ones((3, 3), np.uint8), iterations=1)
 
-        raw_boxes: list[tuple[float, tuple[int, int, int, int]]] = []
-        for mask in (mask_otsu, mask_hi, mask_edge):
+        # Mask khusus plat hitam (teks putih terang di atas dasar gelap):
+        # Top-hat menonjolkan huruf terang tanpa ikut mengambil background gelap/bodi motor,
+        # lalu di-close horizontal + vertikal agar baris utama & tanggal menyatu dengan margin aman.
+        tophat = cv2.morphologyEx(enhanced, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (19, 19)))
+        _, thresh_tophat = cv2.threshold(tophat, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        mask_black_tophat = cv2.morphologyEx(
+            thresh_tophat, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 19))
+        )
+        mask_black_tophat = cv2.dilate(mask_black_tophat, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 5)), iterations=1)
+
+        # Tambahan mask dark-plate inverse Otsu untuk plat hitam berkontras jelas
+        _, thresh_inv = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        mask_black_inv = cv2.morphologyEx(thresh_inv, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 5)))
+
+        raw_boxes: list[tuple[float, tuple[int, int, int, int]]] = self._propose_char_row_boxes(enhanced, W, H)
+        for is_tophat, mask in (
+            (False, mask_otsu),
+            (False, mask_hi),
+            (False, mask_edge),
+            (True, mask_black_tophat),
+            (False, mask_black_inv),
+        ):
             contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             for cnt in contours:
                 x, y, w, h = cv2.boundingRect(cnt)
+                if is_tophat:
+                    # Tophat mengetatkan kotak pada huruf putihnya saja; beri padding agar
+                    # margin plat hitam tidak terpotong & huruf tidak menempel tepi crop.
+                    pad_x = max(6, int(round(w * 0.08)))
+                    pad_y_top = max(6, int(round(h * 0.30)))
+                    pad_y_bot = max(8, int(round(h * 0.45)))
+                    x1_p = max(0, x - pad_x)
+                    y1_p = max(0, y - pad_y_top)
+                    x2_p = min(W, x + w + pad_x)
+                    y2_p = min(H, y + h + pad_y_bot)
+                    x, y, w, h = x1_p, y1_p, x2_p - x1_p, y2_p - y1_p
+
                 area_ratio = (w * h) / float(max(1, W * H))
                 aspect = w / float(h + 1e-5)
-                if area_ratio < 0.003 or area_ratio > 0.35:
+                if area_ratio < 0.003 or area_ratio > 0.45:
                     continue
-                if not (1.5 <= aspect <= 5.2) or w < 45 or h < 18:
+                if not (1.4 <= aspect <= 5.8) or w < 45 or h < 18:
                     continue
                 if face_boxes_px:
                     overlaps_face = any(
@@ -348,15 +510,16 @@ class PlateResNetOCR:
         unique_boxes: list[tuple[int, int, int, int]] = []
         for _, box in raw_boxes:
             bx, by, bw, bh = box
-            dup = any(
-                (max(0, min(bx + bw, ux + uw) - max(bx, ux)) * max(0, min(by + bh, uy + uh) - max(by, uy)))
-                / float(min(bw * bh, uw * uh) + 1e-5)
-                > 0.65
-                for ux, uy, uw, uh in unique_boxes
-            )
+            dup = False
+            for ux, uy, uw, uh in unique_boxes:
+                inter = max(0, min(bx + bw, ux + uw) - max(bx, ux)) * max(0, min(by + bh, uy + uh) - max(by, uy))
+                union = max(1, bw * bh + uw * uh - inter)
+                if (inter / float(union)) > 0.65:
+                    dup = True
+                    break
             if not dup:
                 unique_boxes.append(box)
-            if len(unique_boxes) >= 15:
+            if len(unique_boxes) >= 25:
                 break
 
         best_score = -1e9
@@ -383,7 +546,7 @@ class PlateResNetOCR:
                 span_w = (max(b[0] + b[2] for b in c_boxes) - min(b[0] for b in c_boxes)) / float(cW)
                 hs = [b[3] for b in c_boxes]
                 uniform = 1.0 / (1.0 + float(np.std(hs)) / (float(np.mean(hs)) + 1e-5))
-                score = min(n_chars, 9) * 3.2 + span_w * 5.0 + uniform * 4.0 + (2.5 if 5 <= n_chars <= 9 else 0.0)
+                score = min(n_chars, 9) * 3.2 + span_w * 5.0 + uniform * 4.0 + (6.0 if 5 <= n_chars <= 9 else 0.0)
             else:
                 score = -5.0
 
@@ -391,11 +554,21 @@ class PlateResNetOCR:
                 score += 8.0
             if pure_white_ratio > 0.42 and not has_date:
                 score -= 18.0
+            # Penalti jika karakter baris utama terpotong menempel tepi atas/bawah kandidat
+            # (ciri khas sub-crop yang memotong sebagian karakter, bukan kotak plat utuh).
+            if c_main_box is not None:
+                if c_main_box[1] <= 1:
+                    score -= 10.0
+                if c_main_box[3] >= cH - 1 and not has_date:
+                    score -= 6.0
 
             cx, cy = x + w / 2.0, y + h / 2.0
             dist_center = abs(cx - W / 2.0) / float(W)
             score += (1.0 - dist_center) * 2.0
-            score += (4.0 if cy > H * 0.52 else -3.0) if H > W else (1.0 if cy > H * 0.35 else -1.0)
+            if H > W:
+                score += 2.0 if cy >= H * 0.30 else -3.0
+            else:
+                score += 1.0 if cy >= H * 0.30 else -1.0
 
             if score > best_score:
                 best_score = score

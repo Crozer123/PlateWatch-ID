@@ -807,17 +807,18 @@ class VisionEngine:
 
     def _detect_plate_internal(
         self,
-        img_bgr: np.ndarray,
-        face_boxes_px: list[tuple[float, float, float, float]],
+        plate_img_bgr: np.ndarray,
+        face_boxes_px: Optional[list[tuple[float, float, float, float]]] = None,
         fast_mode: bool = False,
     ) -> tuple[Optional[str], Optional[dict[str, Any]]]:
-        h, w = img_bgr.shape[:2]
+        """Deteksi dan OCR plat dari citra BGR asli (terpisah dari pipeline/lighting wajah)."""
+        h, w = plate_img_bgr.shape[:2]
 
         # Jika model YOLO memiliki kelas plate khusus, prioritaskan crop dari YOLO plate
         plate_yolo = self.plate_yolo_model or (self.yolo_model if self.yolo_has_plate_class else None)
         if plate_yolo is not None and self.yolo_has_plate_class:
             with self._infer_lock:
-                preds = plate_yolo.predict(img_bgr, conf=0.40, imgsz=640, verbose=False)[0]
+                preds = plate_yolo.predict(plate_img_bgr, conf=0.40, imgsz=640, verbose=False)[0]
             for box in preds.boxes:
                 cls_id = int(box.cls[0])
                 cls_name = str(plate_yolo.names.get(cls_id, "")).lower()
@@ -827,7 +828,7 @@ class VisionEngine:
                 x1, y1 = max(0, x1), max(0, y1)
                 x2, y2 = min(w, x2), min(h, y2)
                 if x2 > x1 + 10 and y2 > y1 + 6:
-                    crop = img_bgr[y1:y2, x1:x2]
+                    crop = plate_img_bgr[y1:y2, x1:x2]
                     plate_text: Optional[str] = None
                     if self.plate_resnet_ocr is not None:
                         raw_txt, _ = self.plate_resnet_ocr.read_plate_crop(crop)
@@ -848,10 +849,10 @@ class VisionEngine:
                         }
 
         if self.plate_resnet_ocr is not None:
-            pbox = self.plate_resnet_ocr.detect_plate_box(img_bgr, face_boxes_px=face_boxes_px)
+            pbox = self.plate_resnet_ocr.detect_plate_box(plate_img_bgr, face_boxes_px=None)
             if pbox is not None:
                 px1, py1, px2, py2 = pbox
-                crop = img_bgr[py1:py2, px1:px2]
+                crop = plate_img_bgr[py1:py2, px1:px2]
                 raw_txt, resnet_conf = self.plate_resnet_ocr.read_plate_crop(crop)
                 plate_text = normalize_indonesian_plate(raw_txt) if raw_txt else None
                 if plate_text:
@@ -867,13 +868,13 @@ class VisionEngine:
         canvas = 640 if fast_mode else 960
         with self._infer_lock:
             ocr_res = self.ocr_reader.readtext(
-                img_bgr,
+                plate_img_bgr,
                 detail=1,
                 canvas_size=canvas,
                 mag_ratio=1.0 if fast_mode else 1.2,
                 paragraph=False,
             )
-        return parse_indonesian_plate(ocr_res, face_boxes_px, w, h)
+        return parse_indonesian_plate(ocr_res, face_boxes_px or [], w, h)
 
     def extract_face_embedding(
         self,
@@ -931,13 +932,19 @@ class VisionEngine:
         h, w = img_bgr.shape[:2]
         if max(h, w) > 640:
             scale = 640.0 / max(h, w)
-            small = cv2.resize(img_bgr, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA)
+            face_input = cv2.resize(img_bgr, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA)
         else:
-            small = img_bgr
+            face_input = img_bgr
+
+        if max(h, w) > 1280:
+            scale_p = 1280.0 / max(h, w)
+            plate_input = cv2.resize(img_bgr, (int(round(w * scale_p)), int(round(h * scale_p))), interpolation=cv2.INTER_AREA)
+        else:
+            plate_input = img_bgr
 
         with self._infer_lock:
-            _, face_boxes, face_boxes_px, _, obscured_face = self._detect_faces_internal(small)
-            plate_candidate, plate_box = self._detect_plate_internal(small, face_boxes_px, fast_mode=True)
+            _, face_boxes, _, _, obscured_face = self._detect_faces_internal(face_input)
+            plate_candidate, plate_box = self._detect_plate_internal(plate_input, None, fast_mode=True)
 
         face_ok = len(face_boxes) > 0
         plate_ok = plate_candidate is not None and plate_box is not None
@@ -981,10 +988,10 @@ class VisionEngine:
             target_img = img_bgr
 
         with self._infer_lock:
+            # Pipeline wajah: memakai adaptive_face_lighting + anti-hand 5-landmark YuNet
             work_img, face_boxes, face_boxes_px, yunet_row, obscured_face = self._detect_faces_internal(target_img)
-            plate_number, plate_box = self._detect_plate_internal(target_img, face_boxes_px, fast_mode=False)
-            if plate_number is None and work_img is not target_img:
-                plate_number, plate_box = self._detect_plate_internal(work_img, face_boxes_px, fast_mode=False)
+            # Pipeline plat: memakai citra asli tanpa adaptive_face_lighting dan tanpa filter face_boxes
+            plate_number, plate_box = self._detect_plate_internal(target_img, None, fast_mode=False)
 
             embedding = None
             if face_boxes_px and yunet_row is not None:
