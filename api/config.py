@@ -29,6 +29,9 @@ if not PLATE_YOLO_PATH.exists() and (MODELS_DIR / "plate_best.onnx").exists():
 
 YUNET_PATH = MODELS_DIR / "face_detection_yunet_2023mar.onnx"
 SFACE_PATH = MODELS_DIR / "face_recognition_sface_2021dec.onnx"
+OCR_RESNET_PATH = MODELS_DIR / "ocr_resnet18.onnx"
+if not OCR_RESNET_PATH.exists() and (BASE_DIR / "ocr_resnet18.onnx").exists():
+    OCR_RESNET_PATH = BASE_DIR / "ocr_resnet18.onnx"
 
 # Server networking & upload guards
 HOST = os.getenv("PLATEWATCH_HOST", "0.0.0.0")
