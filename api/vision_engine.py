@@ -19,7 +19,16 @@ from ultralytics import YOLO
 
 from face_preprocess import adaptive_face_lighting, apply_face_segmentation, tighten_face_bbox
 
-from .config import FACE_YOLO_PATH, FACE_YOLO_PT_FALLBACK, MODELS_DIR, PLATE_YOLO_PATH, SFACE_PATH, YUNET_PATH
+from .config import (
+    FACE_YOLO_PATH,
+    FACE_YOLO_PT_FALLBACK,
+    MODELS_DIR,
+    OCR_RESNET_PATH,
+    PLATE_YOLO_PATH,
+    SFACE_PATH,
+    YUNET_PATH,
+)
+from .plate_ocr import PlateResNetOCR
 
 
 _LETTER_MAP = {"0": "O", "1": "I", "2": "Z", "4": "A", "5": "S", "6": "G", "8": "B"}
@@ -282,6 +291,7 @@ class VisionEngine:
         self.plate_model_name: str = "EasyOCR"
         self.yolo_has_plate_class = False
         self.yolo_has_face_class = False
+        self.plate_resnet_ocr: Optional[PlateResNetOCR] = None
         self.ocr_reader: Optional[easyocr.Reader] = None
         self.loaded = False
 
@@ -348,10 +358,14 @@ class VisionEngine:
             loaded_names = ", ".join(p.name for p in loaded_models) or "None"
 
             self.ocr_reader = easyocr.Reader(["en"], gpu=False, verbose=False)
+            if OCR_RESNET_PATH.exists():
+                self.plate_resnet_ocr = PlateResNetOCR(OCR_RESNET_PATH)
+                if "ResNetOCR" not in self.plate_model_name:
+                    self.plate_model_name = f"{self.plate_model_name} + ResNetOCR"
             self.loaded = True
             print(
                 f"[VisionEngine] Loaded | Face={self.face_model_name} | SFace=OK | "
-                f"Plate={self.plate_model_name} | YOLO={loaded_names}"
+                f"Plate={self.plate_model_name} | ResNetOCR={self.plate_resnet_ocr is not None} | YOLO={loaded_names}"
             )
 
     def status_flags(self) -> dict[str, bool]:
@@ -361,6 +375,7 @@ class VisionEngine:
             "yolo": self.yolo_model is not None,
             "face_yolo": self.face_yolo_model is not None,
             "plate_yolo": self.plate_yolo_model is not None,
+            "plate_resnet_ocr": self.plate_resnet_ocr is not None,
             "easyocr": self.ocr_reader is not None,
         }
 
@@ -771,9 +786,15 @@ class VisionEngine:
                 x2, y2 = min(w, x2), min(h, y2)
                 if x2 > x1 + 10 and y2 > y1 + 6:
                     crop = img_bgr[y1:y2, x1:x2]
-                    with self._infer_lock:
-                        res = self.ocr_reader.readtext(crop, detail=1)
-                    plate_text, _ = parse_indonesian_plate(res, [], crop.shape[1], crop.shape[0])
+                    plate_text: Optional[str] = None
+                    if self.plate_resnet_ocr is not None:
+                        raw_txt, _ = self.plate_resnet_ocr.read_plate_crop(crop)
+                        if raw_txt:
+                            plate_text = normalize_indonesian_plate(raw_txt)
+                    if not plate_text:
+                        with self._infer_lock:
+                            res = self.ocr_reader.readtext(crop, detail=1)
+                        plate_text, _ = parse_indonesian_plate(res, [], crop.shape[1], crop.shape[0])
                     if plate_text:
                         return plate_text, {
                             "label": "plate",
@@ -783,6 +804,23 @@ class VisionEngine:
                             "x2": round(x2 / w, 4),
                             "y2": round(y2 / h, 4),
                         }
+
+        if self.plate_resnet_ocr is not None:
+            pbox = self.plate_resnet_ocr.detect_plate_box(img_bgr, face_boxes_px=face_boxes_px)
+            if pbox is not None:
+                px1, py1, px2, py2 = pbox
+                crop = img_bgr[py1:py2, px1:px2]
+                raw_txt, resnet_conf = self.plate_resnet_ocr.read_plate_crop(crop)
+                plate_text = normalize_indonesian_plate(raw_txt) if raw_txt else None
+                if plate_text:
+                    return plate_text, {
+                        "label": "plate",
+                        "confidence": round(min(1.0, max(0.0, resnet_conf)), 2),
+                        "x1": round(px1 / w, 4),
+                        "y1": round(py1 / h, 4),
+                        "x2": round(px2 / w, 4),
+                        "y2": round(py2 / h, 4),
+                    }
 
         canvas = 640 if fast_mode else 960
         with self._infer_lock:
