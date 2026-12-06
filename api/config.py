@@ -19,9 +19,21 @@ SECRET_FILE = Path(os.getenv("PLATEWATCH_SECRET_FILE", str(BASE_DIR / ".platewat
 ENV_MODE = os.getenv("PLATEWATCH_ENV", "dev").strip().lower()
 
 # Model paths (terpisah antara wajah dan plat agar tidak saling menimpa)
-FACE_YOLO_PATH = MODELS_DIR / "face_best.onnx"
-if not FACE_YOLO_PATH.exists() and (MODELS_DIR / "best.pt").exists():
+_env_face_model = os.getenv("PLATEWATCH_FACE_MODEL", "").strip()
+if _env_face_model:
+    FACE_YOLO_PATH = Path(_env_face_model)
+elif (MODELS_DIR / "face_best.onnx").exists():
+    FACE_YOLO_PATH = MODELS_DIR / "face_best.onnx"
+elif (MODELS_DIR / "best_overall.pt").exists():
+    FACE_YOLO_PATH = MODELS_DIR / "best_overall.pt"
+else:
     FACE_YOLO_PATH = MODELS_DIR / "best.pt"
+
+FACE_YOLO_PT_FALLBACK = (
+    MODELS_DIR / "best_overall.pt"
+    if (MODELS_DIR / "best_overall.pt").exists()
+    else MODELS_DIR / "best.pt"
+)
 
 PLATE_YOLO_PATH = MODELS_DIR / "plate_best.pt"
 if not PLATE_YOLO_PATH.exists() and (MODELS_DIR / "plate_best.onnx").exists():

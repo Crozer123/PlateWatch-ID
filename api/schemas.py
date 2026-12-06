@@ -23,6 +23,7 @@ class HealthResponse(BaseModel):
     authenticated: bool = True
     storage: str = "on-device-sqlite"
     models: dict[str, bool] = {}
+    model_info: dict[str, str] = {}
 
 
 class DetectFrameResponse(BaseModel):

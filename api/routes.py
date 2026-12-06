@@ -4,6 +4,7 @@ routes.py — FastAPI Endpoints Stateless Vision Inference (DB SQLite tertanam d
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import datetime
 from typing import Any, Optional
@@ -85,6 +86,7 @@ def health(request: Request) -> HealthResponse:
         authenticated=True,
         storage="on-device-sqlite",
         models=eng.status_flags(),
+        model_info=eng.model_details(),
     )
 
 
@@ -97,8 +99,8 @@ def health(request: Request) -> HealthResponse:
 async def detect_frame(file: UploadFile = File(...)) -> DetectFrameResponse:
     eng = _ensure_ready()
     raw = await file.read(MAX_FILE_SIZE + 1)
-    img_bgr = _decode_upload(raw)
-    res = eng.detect_frame_presence(img_bgr)
+    img_bgr = await asyncio.to_thread(_decode_upload, raw)
+    res = await asyncio.to_thread(eng.detect_frame_presence, img_bgr)
     return DetectFrameResponse(**res)
 
 
@@ -111,9 +113,9 @@ async def detect_frame(file: UploadFile = File(...)) -> DetectFrameResponse:
 async def analyze_frame(file: UploadFile = File(...)) -> AnalyzeFrameResponse:
     eng = _ensure_ready()
     raw = await file.read(MAX_FILE_SIZE + 1)
-    img_bgr = _decode_upload(raw)
+    img_bgr = await asyncio.to_thread(_decode_upload, raw)
     t0 = time.perf_counter()
-    analysis = eng.analyze_full(img_bgr)
+    analysis = await asyncio.to_thread(eng.analyze_full, img_bgr)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     now_iso = datetime.now().isoformat(timespec="seconds")
 

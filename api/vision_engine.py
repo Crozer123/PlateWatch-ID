@@ -19,7 +19,7 @@ from ultralytics import YOLO
 
 from face_preprocess import adaptive_face_lighting, apply_face_segmentation, tighten_face_bbox
 
-from .config import FACE_YOLO_PATH, MODELS_DIR, PLATE_YOLO_PATH, SFACE_PATH, YUNET_PATH
+from .config import FACE_YOLO_PATH, FACE_YOLO_PT_FALLBACK, MODELS_DIR, PLATE_YOLO_PATH, SFACE_PATH, YUNET_PATH
 
 
 _LETTER_MAP = {"0": "O", "1": "I", "2": "Z", "4": "A", "5": "S", "6": "G", "8": "B"}
@@ -40,6 +40,7 @@ def _ensure_model(path: Path, url: str) -> Path:
 
 
 def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    """Overlap containment ratio (inter / min_area) untuk membuang teks OCR di dalam area wajah."""
     ax1, ay1, ax2, ay2 = a
     bx1, by1, bx2, by2 = b
     ix1, iy1 = max(ax1, bx1), max(ay1, by1)
@@ -50,6 +51,21 @@ def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float,
     area_a = max(1e-6, (ax2 - ax1) * (ay2 - ay1))
     area_b = max(1e-6, (bx2 - bx1) * (by2 - by1))
     return inter / min(area_a, area_b)
+
+
+def _standard_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    """Standard Jaccard IoU (inter / union) agar kotak palsu besar tidak membajak wajah kecil."""
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    area_a = max(1e-6, (ax2 - ax1) * (ay2 - ay1))
+    area_b = max(1e-6, (bx2 - bx1) * (by2 - by1))
+    union = max(1e-6, area_a + area_b - inter)
+    return inter / union
 
 
 def _to_letters(s: str) -> tuple[str, int] | None:
@@ -239,16 +255,31 @@ def parse_indonesian_plate(
 
 
 class VisionEngine:
-    """Engine terpadu untuk deteksi wajah, ekstraksi embedding SFace, dan OCR plat nomor."""
+    """Engine terpadu untuk deteksi wajah terverifikasi landmark, pengenalan SFace, dan OCR plat nomor."""
+
+    YUNET_MAIN_SCORE = 0.62
+    YUNET_ROI_SCORE = 0.58
+    YUNET_LOW_SCORE = 0.35
+    YOLO_PREDICT_CONF = 0.40
+    YOLO_ACCEPT_CONF = 0.55
+    YOLO_MASKED_CONF = 0.65
+    MIN_FACE_SIZE_PX = 20
+    MIN_FACE_ASPECT = 0.45
+    MAX_FACE_ASPECT = 1.65
+    FACE_MATCH_IOU = 0.30
+    ROI_MATCH_IOU = 0.25
 
     def __init__(self) -> None:
         self._infer_lock = threading.RLock()
         self.yunet = None
+        self.yunet_roi = None
         self.yunet_low = None
         self.sface = None
         self.yolo_model: Optional[YOLO] = None
         self.face_yolo_model: Optional[YOLO] = None
         self.plate_yolo_model: Optional[YOLO] = None
+        self.face_model_name: str = "YuNet"
+        self.plate_model_name: str = "EasyOCR"
         self.yolo_has_plate_class = False
         self.yolo_has_face_class = False
         self.ocr_reader: Optional[easyocr.Reader] = None
@@ -262,15 +293,43 @@ class VisionEngine:
             yunet_file = _ensure_model(YUNET_PATH, _YUNET_URL)
             sface_file = _ensure_model(SFACE_PATH, _SFACE_URL)
 
-            self.yunet = cv2.FaceDetectorYN.create(str(yunet_file), "", (320, 320), score_threshold=0.55)
-            self.yunet_low = cv2.FaceDetectorYN.create(str(yunet_file), "", (320, 320), score_threshold=0.28)
+            self.yunet = cv2.FaceDetectorYN.create(
+                str(yunet_file), "", (320, 320), score_threshold=self.YUNET_MAIN_SCORE
+            )
+            self.yunet_roi = cv2.FaceDetectorYN.create(
+                str(yunet_file), "", (320, 320), score_threshold=self.YUNET_ROI_SCORE
+            )
+            self.yunet_low = cv2.FaceDetectorYN.create(
+                str(yunet_file), "", (320, 320), score_threshold=self.YUNET_LOW_SCORE
+            )
             self.sface = cv2.FaceRecognizerSF.create(str(sface_file), "")
 
-            # Muat model YOLO yang tersedia tanpa saling menimpa antara wajah & plat
+            # Muat model YOLO wajah (prioritas face_best.onnx, fallback best_overall.pt / best.pt)
+            # serta model YOLO plat bila tersedia, tanpa saling menimpa.
             loaded_models: dict[Path, YOLO] = {}
-            for candidate in (FACE_YOLO_PATH, PLATE_YOLO_PATH):
-                if candidate.exists() and candidate not in loaded_models:
-                    loaded_models[candidate] = YOLO(str(candidate), task="detect")
+            face_candidates = [FACE_YOLO_PATH]
+            if FACE_YOLO_PT_FALLBACK != FACE_YOLO_PATH:
+                face_candidates.append(FACE_YOLO_PT_FALLBACK)
+
+            for cand in face_candidates:
+                if not cand.exists() or cand in loaded_models:
+                    continue
+                try:
+                    m = YOLO(str(cand), task="detect")
+                    # Warmup sekaligus memastikan sesi ONNX/PyTorch valid
+                    m.predict(np.zeros((320, 320, 3), dtype=np.uint8), conf=0.5, imgsz=320, verbose=False)
+                    loaded_models[cand] = m
+                    break
+                except Exception as exc:
+                    print(f"[WARN] Gagal memuat model wajah {cand.name}: {exc}")
+
+            if PLATE_YOLO_PATH.exists() and PLATE_YOLO_PATH not in loaded_models:
+                try:
+                    mp = YOLO(str(PLATE_YOLO_PATH), task="detect")
+                    mp.predict(np.zeros((320, 320, 3), dtype=np.uint8), conf=0.5, imgsz=320, verbose=False)
+                    loaded_models[PLATE_YOLO_PATH] = mp
+                except Exception as exc:
+                    print(f"[WARN] Gagal memuat model plat {PLATE_YOLO_PATH.name}: {exc}")
 
             for path_key, m in loaded_models.items():
                 names = [str(v).lower() for v in m.names.values()]
@@ -279,18 +338,20 @@ class VisionEngine:
                 if has_plate and self.plate_yolo_model is None:
                     self.plate_yolo_model = m
                     self.yolo_has_plate_class = True
+                    self.plate_model_name = f"{path_key.name} + EasyOCR"
                 if has_face and self.face_yolo_model is None:
                     self.face_yolo_model = m
                     self.yolo_has_face_class = True
+                    self.face_model_name = f"{path_key.name} (YOLO26n) + YuNet"
 
-            self.yolo_model = self.plate_yolo_model or self.face_yolo_model
+            self.yolo_model = self.face_yolo_model or self.plate_yolo_model
             loaded_names = ", ".join(p.name for p in loaded_models) or "None"
 
             self.ocr_reader = easyocr.Reader(["en"], gpu=False, verbose=False)
             self.loaded = True
             print(
-                f"[VisionEngine] Loaded | YuNet=OK | SFace=OK | YOLO={loaded_names} "
-                f"(plate_cls={self.yolo_has_plate_class}, face_cls={self.yolo_has_face_class}) | EasyOCR=OK"
+                f"[VisionEngine] Loaded | Face={self.face_model_name} | SFace=OK | "
+                f"Plate={self.plate_model_name} | YOLO={loaded_names}"
             )
 
     def status_flags(self) -> dict[str, bool]:
@@ -303,18 +364,26 @@ class VisionEngine:
             "easyocr": self.ocr_reader is not None,
         }
 
+    def model_details(self) -> dict[str, str]:
+        return {
+            "face_detector": self.face_model_name,
+            "face_recognizer": "SFace (128-D)" if self.sface is not None else "None",
+            "plate_detector": self.plate_model_name,
+        }
+
     @staticmethod
-    def _is_lower_face_covered(img_bgr: np.ndarray, yunet_row: np.ndarray) -> bool:
+    def _is_lower_face_covered_box(img_bgr: np.ndarray, box_xyxy: tuple[float, float, float, float]) -> bool:
         """
         Mendeteksi apakah area hidung-mulut wajah tertutup masker/kain pada citra berwarna (RGB):
         dahi/pipi atas terlihat kulit, sedangkan area hidung-mulut tidak menunjukkan kulit dan warnanya kontras.
         """
         h, w = img_bgr.shape[:2]
-        fx, fy, fw, fh = (float(v) for v in yunet_row[:4])
+        bx1, by1, bx2, by2 = box_xyxy
+        fw, fh = bx2 - bx1, by2 - by1
         if fw < 36 or fh < 36:
             return False
-        x1, y1 = max(0, int(round(fx))), max(0, int(round(fy)))
-        x2, y2 = min(w, int(round(fx + fw))), min(h, int(round(fy + fh)))
+        x1, y1 = max(0, int(round(bx1))), max(0, int(round(by1)))
+        x2, y2 = min(w, int(round(bx2))), min(h, int(round(by2)))
         roi = img_bgr[y1:y2, x1:x2]
         if roi.shape[0] < 32 or roi.shape[1] < 32:
             return False
@@ -342,93 +411,340 @@ class VisionEngine:
         chroma_dist = float(np.linalg.norm(up_lab[1:] - lo_lab[1:]))
         return up_skin >= 0.45 and lo_skin < 0.12 and chroma_dist >= 14.0
 
+    @classmethod
+    def _is_lower_face_covered(cls, img_bgr: np.ndarray, yunet_row: np.ndarray) -> bool:
+        fx, fy, fw, fh = (float(v) for v in yunet_row[:4])
+        return cls._is_lower_face_covered_box(img_bgr, (fx, fy, fx + fw, fy + fh))
+
+    @classmethod
+    def _is_plausible_face_box(cls, box_xyxy: tuple[float, float, float, float]) -> bool:
+        x1, y1, x2, y2 = box_xyxy
+        bw = x2 - x1
+        bh = y2 - y1
+        if bw < cls.MIN_FACE_SIZE_PX or bh < cls.MIN_FACE_SIZE_PX:
+            return False
+        aspect = bw / max(bh, 1e-6)
+        return cls.MIN_FACE_ASPECT <= aspect <= cls.MAX_FACE_ASPECT
+
+    @classmethod
+    def _is_valid_face_landmarks(cls, row: np.ndarray, img_w: int, img_h: int) -> bool:
+        """
+        Verifikasi anatomis 5 landmark YuNet (mata kanan, mata kiri, hidung, mulut kanan, mulut kiri)
+        agar tangan, jari, lengan, atau objek berkulit tidak pernah lolos sebagai wajah.
+        """
+        arr = np.asarray(row, dtype=np.float32).ravel()
+        if arr.size < 15 or not np.all(np.isfinite(arr[:15])):
+            return False
+        fx, fy, fw, fh = float(arr[0]), float(arr[1]), float(arr[2]), float(arr[3])
+        if not cls._is_plausible_face_box((fx, fy, fx + fw, fy + fh)):
+            return False
+
+        lm = arr[4:14].reshape(5, 2)
+        re, le, nose, rm, lm_pt = lm[0], lm[1], lm[2], lm[3], lm[4]
+
+        # Semua landmark harus berada di dalam kotak wajah (+margin 15%) dan batas gambar
+        pad_x = 0.15 * fw
+        pad_y = 0.15 * fh
+        for px, py in lm:
+            if px < -2.0 or px > img_w + 2.0 or py < -2.0 or py > img_h + 2.0:
+                return False
+            if px < (fx - pad_x) or px > (fx + fw + pad_x):
+                return False
+            if py < (fy - pad_y) or py > (fy + fh + pad_y):
+                return False
+
+        # Mata kiri (sisi kanan gambar) harus berada di kanan mata kanan, jarak mata proporsional
+        inter_ocular = float(np.linalg.norm(le - re))
+        if inter_ocular < 5.0 or not (0.15 * fw <= inter_ocular <= 0.85 * fw):
+            return False
+        if float(le[0] - re[0]) < 0.12 * fw:
+            return False
+        if abs(float(le[1] - re[1])) > 0.65 * inter_ocular:
+            return False
+
+        # Lebar mulut & urutan sudut mulut
+        mouth_w = float(np.linalg.norm(lm_pt - rm))
+        if float(lm_pt[0] - rm[0]) < 0.10 * fw or not (0.14 * fw <= mouth_w <= 0.85 * fw):
+            return False
+
+        # Urutan vertikal anatomis wajah: mata di atas hidung, hidung di atas mulut
+        eye_mid_y = 0.5 * (float(re[1]) + float(le[1]))
+        mouth_mid_y = 0.5 * (float(rm[1]) + float(lm_pt[1]))
+        nose_x, nose_y = float(nose[0]), float(nose[1])
+        if nose_y <= eye_mid_y + 0.03 * fh:
+            return False
+        if mouth_mid_y <= nose_y + 0.03 * fh:
+            return False
+        eye_mouth_dy = mouth_mid_y - eye_mid_y
+        if not (0.18 * fh <= eye_mouth_dy <= 0.78 * fh):
+            return False
+        if not (fx + 0.08 * fw <= nose_x <= fx + 0.92 * fw):
+            return False
+
+        return True
+
+    def _verify_yolo_box_with_yunet_roi(
+        self,
+        work_img: np.ndarray,
+        yolo_box: tuple[float, float, float, float],
+    ) -> Optional[np.ndarray]:
+        """
+        Verifikasi tahap-2: crop & perbesar ROI sekitar kandidat YOLO26n lalu uji dengan YuNet.
+        Menyelamatkan wajah asli yang kecil/jauh/di bawah helm, sekaligus menolak 100% tangan/kulit.
+        """
+        detector = self.yunet_roi or self.yunet
+        if detector is None:
+            return None
+
+        h, w = work_img.shape[:2]
+        x1, y1, x2, y2 = yolo_box
+        bw, bh = x2 - x1, y2 - y1
+        pad_x = 0.30 * bw
+        pad_y = 0.30 * bh
+        rx1 = max(0, int(round(x1 - pad_x)))
+        ry1 = max(0, int(round(y1 - pad_y)))
+        rx2 = min(w, int(round(x2 + pad_x)))
+        ry2 = min(h, int(round(y2 + pad_y)))
+        roi_w, roi_h = rx2 - rx1, ry2 - ry1
+        if roi_w < 24 or roi_h < 24:
+            return None
+
+        roi = work_img[ry1:ry2, rx1:rx2]
+        min_side = min(roi_w, roi_h)
+        scale = min(3.0, 160.0 / min_side) if min_side < 160 else 1.0
+        if scale > 1.02:
+            up_w = int(round(roi_w * scale))
+            up_h = int(round(roi_h * scale))
+            roi_in = cv2.resize(roi, (up_w, up_h), interpolation=cv2.INTER_CUBIC)
+        else:
+            scale = 1.0
+            up_w, up_h = roi_w, roi_h
+            roi_in = roi
+
+        detector.setInputSize((up_w, up_h))
+        _, dets = detector.detect(roi_in)
+        if dets is None or len(dets) == 0:
+            return None
+
+        best_row: Optional[np.ndarray] = None
+        best_rank = -1.0
+        for d in dets:
+            score = float(d[14])
+            if score < self.YUNET_ROI_SCORE:
+                continue
+            mapped = np.asarray(d, dtype=np.float32).copy()
+            mapped[0] = rx1 + float(d[0]) / scale
+            mapped[1] = ry1 + float(d[1]) / scale
+            mapped[2] = float(d[2]) / scale
+            mapped[3] = float(d[3]) / scale
+            for k in range(5):
+                mapped[4 + 2 * k] = rx1 + float(d[4 + 2 * k]) / scale
+                mapped[5 + 2 * k] = ry1 + float(d[5 + 2 * k]) / scale
+
+            if not self._is_valid_face_landmarks(mapped, w, h):
+                continue
+            mx1, my1 = float(mapped[0]), float(mapped[1])
+            mx2, my2 = mx1 + float(mapped[2]), my1 + float(mapped[3])
+            mcx, mcy = 0.5 * (mx1 + mx2), 0.5 * (my1 + my2)
+            if not (x1 <= mcx <= x2 and y1 <= mcy <= y2):
+                continue
+            iou = _standard_iou(yolo_box, (mx1, my1, mx2, my2))
+            if iou < self.ROI_MATCH_IOU:
+                continue
+            rank = score * iou
+            if rank > best_rank:
+                best_rank = rank
+                best_row = mapped
+
+        return best_row
+
     def _detect_faces_internal(
         self, img_bgr: np.ndarray
     ) -> tuple[np.ndarray, list[dict[str, Any]], list[tuple[float, float, float, float]], Optional[np.ndarray], bool]:
         """
-        Mendeteksi wajah dengan YuNet (prioritas karena punya 5 landmark untuk segmentasi + SFace).
-        Juga mengembalikan flag `obscured_face` jika wajah terdeteksi tertutup masker/visor/kurang jelas.
+        Deteksi wajah 2-tahap anti false-positive (tangan/lengan/kulit ditolak):
+          1. YOLO26n mengusulkan kandidat wajah (bagus pada kondisi gelap/helm),
+             WAJIB diverifikasi 5 titik landmark anatomis YuNet (full-frame atau ROI-crop)
+             dengan pencocokan 1-ke-1 menggunakan standard IoU.
+          2. Fallback ke YuNet utama tervalidasi landmark bila YOLO tidak menemukan wajah.
+          3. Deteksi lemah (`yunet_low`) tidak pernah meloloskan kotak wajah; hanya dipakai
+             untuk penanda `obscured_face` (wajah tertutup masker/visor).
         """
         work_img, _ = adaptive_face_lighting(img_bgr)
         h, w = work_img.shape[:2]
 
+        obscured_face = False
+        verified_candidates: list[tuple[float, float, tuple[float, float, float, float], np.ndarray]] = []
+
+        valid_yunet_rows: list[np.ndarray] = []
+        weak_rows: list[np.ndarray] = []
         with self._infer_lock:
             self.yunet.setInputSize((w, h))
             _, raw_faces = self.yunet.detect(work_img)
+            if raw_faces is not None and len(raw_faces) > 0:
+                for row in raw_faces:
+                    if float(row[14]) >= self.YUNET_MAIN_SCORE and self._is_valid_face_landmarks(row, w, h):
+                        valid_yunet_rows.append(np.asarray(row, dtype=np.float32))
+            elif self.yunet_low is not None:
+                self.yunet_low.setInputSize((w, h))
+                _, weak_faces = self.yunet_low.detect(work_img)
+                if weak_faces is not None and len(weak_faces) > 0:
+                    for row in weak_faces:
+                        arr = np.asarray(row, dtype=np.float32).ravel()
+                        if arr.size < 15 or not np.all(np.isfinite(arr[:15])):
+                            continue
+                        rx, ry, rw, rh = float(arr[0]), float(arr[1]), float(arr[2]), float(arr[3])
+                        if not self._is_plausible_face_box((rx, ry, rx + rw, ry + rh)):
+                            continue
+                        # Pastikan kandidat lemah tetap punya indikasi mata di atas mulut (bukan noise tangan)
+                        lm = arr[4:14].reshape(5, 2)
+                        eye_mid_y = 0.5 * (float(lm[0, 1]) + float(lm[1, 1]))
+                        mouth_mid_y = 0.5 * (float(lm[3, 1]) + float(lm[4, 1]))
+                        if float(np.linalg.norm(lm[1] - lm[0])) >= 4.0 and mouth_mid_y > eye_mid_y:
+                            weak_rows.append(arr)
 
+            used_yunet_indices: set[int] = set()
+
+            # 1. Kandidat dari YOLO26n (diurutkan dari confidence tertinggi, wajib verifikasi landmark YuNet)
+            face_yolo = self.face_yolo_model or (self.yolo_model if self.yolo_has_face_class else None)
+            if face_yolo is not None and self.yolo_has_face_class:
+                preds = face_yolo.predict(work_img, conf=self.YOLO_PREDICT_CONF, imgsz=640, verbose=False)[0]
+                yolo_proposals: list[tuple[float, tuple[float, float, float, float]]] = []
+                for box in preds.boxes:
+                    cls_id = int(box.cls[0])
+                    cls_name = str(face_yolo.names.get(cls_id, "")).lower()
+                    if "face" not in cls_name and "wajah" not in cls_name:
+                        continue
+                    conf = float(box.conf[0])
+                    x1, y1, x2, y2 = (float(v) for v in box.xyxy[0].tolist())
+                    x1, y1 = max(0.0, x1), max(0.0, y1)
+                    x2, y2 = min(float(w), x2), min(float(h), y2)
+                    if not self._is_plausible_face_box((x1, y1, x2, y2)):
+                        continue
+                    yolo_proposals.append((conf, (x1, y1, x2, y2)))
+
+                yolo_proposals.sort(key=lambda item: item[0], reverse=True)
+
+                for conf, ybox in yolo_proposals:
+                    x1, y1, x2, y2 = ybox
+                    if conf < self.YOLO_ACCEPT_CONF:
+                        # Jangan picu alarm masker pada tangan ber-confidence rendah;
+                        # hanya tandai tertutup bila tumpang tindih dengan deteksi wajah lemah / pola masker jelas.
+                        if self._is_lower_face_covered_box(work_img, ybox) and any(
+                            _standard_iou(
+                                ybox, (float(wr[0]), float(wr[1]), float(wr[0] + wr[2]), float(wr[1] + wr[3]))
+                            )
+                            >= 0.25
+                            for wr in weak_rows
+                        ):
+                            obscured_face = True
+                        continue
+
+                    # Tahap A: Cocokkan 1-ke-1 dengan YuNet full-frame memakai standard IoU
+                    matched_idx: Optional[int] = None
+                    matched_row: Optional[np.ndarray] = None
+                    best_iou = 0.0
+                    for idx, row in enumerate(valid_yunet_rows):
+                        if idx in used_yunet_indices:
+                            continue
+                        rx, ry, rw, rh = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+                        rcx, rcy = rx + 0.5 * rw, ry + 0.5 * rh
+                        if not (x1 <= rcx <= x2 and y1 <= rcy <= y2):
+                            continue
+                        iou = _standard_iou(ybox, (rx, ry, rx + rw, ry + rh))
+                        if iou > best_iou:
+                            best_iou = iou
+                            matched_idx = idx
+                            matched_row = row
+
+                    if matched_row is not None and best_iou >= self.FACE_MATCH_IOU and matched_idx is not None:
+                        used_yunet_indices.add(matched_idx)
+                    else:
+                        # Jangan jalankan ROI tahap-2 jika kotak ini hanya menumpang di atas wajah yang sudah terpakai
+                        overlaps_claimed = any(
+                            _standard_iou(
+                                ybox,
+                                (
+                                    float(valid_yunet_rows[ui][0]),
+                                    float(valid_yunet_rows[ui][1]),
+                                    float(valid_yunet_rows[ui][0] + valid_yunet_rows[ui][2]),
+                                    float(valid_yunet_rows[ui][1] + valid_yunet_rows[ui][3]),
+                                ),
+                            )
+                            >= 0.20
+                            for ui in used_yunet_indices
+                        )
+                        if not overlaps_claimed:
+                            # Tahap B: Verifikasi ulang pada crop ROI yang diperbesar dengan YuNet
+                            matched_row = self._verify_yolo_box_with_yunet_roi(work_img, ybox)
+
+                    # Tanpa konfirmasi 5 landmark YuNet -> TOLAK (mencegah tangan/lengan/kulit lolos)
+                    if matched_row is None:
+                        if conf >= self.YOLO_MASKED_CONF and self._is_lower_face_covered_box(work_img, ybox):
+                            obscured_face = True
+                        continue
+
+                    if self._is_lower_face_covered(work_img, matched_row):
+                        obscured_face = True
+                        continue
+
+                    mx1, my1 = float(matched_row[0]), float(matched_row[1])
+                    mx2, my2 = mx1 + float(matched_row[2]), my1 + float(matched_row[3])
+                    tight = tighten_face_bbox((mx1, my1, mx2, my2), matched_row[4:14], w, h, min_size_px=16) or (
+                        max(0.0, mx1),
+                        max(0.0, my1),
+                        min(float(w), mx2),
+                        min(float(h), my2),
+                    )
+                    tx1, ty1, tx2, ty2 = tight
+                    area = (tx2 - tx1) * (ty2 - ty1)
+                    score = max(conf, float(matched_row[14]))
+                    verified_candidates.append((area, score, tight, matched_row))
+
+            # 2. Fallback ke YuNet utama tervalidasi landmark jika YOLO26n belum mendeteksi
+            if not verified_candidates and not obscured_face and valid_yunet_rows:
+                for row in valid_yunet_rows:
+                    if self._is_lower_face_covered(work_img, row):
+                        obscured_face = True
+                        continue
+                    fx, fy, fw, fh = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+                    score = float(row[14])
+                    tight = tighten_face_bbox((fx, fy, fx + fw, fy + fh), row[4:14], w, h, min_size_px=16) or (
+                        max(0.0, fx),
+                        max(0.0, fy),
+                        min(float(w), fx + fw),
+                        min(float(h), fy + fh),
+                    )
+                    tx1, ty1, tx2, ty2 = tight
+                    area = (tx2 - tx1) * (ty2 - ty1)
+                    verified_candidates.append((area, score, tight, row))
+
+        # Urutkan wajah terbesar di indeks 0 & deduplikasi kotak tumpang tindih (NMS)
+        verified_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
         face_boxes_out: list[dict[str, Any]] = []
         face_boxes_px: list[tuple[float, float, float, float]] = []
         best_yunet_row: Optional[np.ndarray] = None
-        best_area = -1.0
-        obscured_face = False
 
-        if raw_faces is not None and len(raw_faces) > 0:
-            for row in raw_faces:
-                fx, fy, fw, fh = float(row[0]), float(row[1]), float(row[2]), float(row[3])
-                score = float(row[14])
-                lm = row[4:14]
-                tight = tighten_face_bbox((fx, fy, fx + fw, fy + fh), lm, w, h, min_size_px=16) or (
-                    max(0.0, fx),
-                    max(0.0, fy),
-                    min(float(w), fx + fw),
-                    min(float(h), fy + fh),
-                )
-                tx1, ty1, tx2, ty2 = tight
-                area = (tx2 - tx1) * (ty2 - ty1)
-                if area > best_area:
-                    best_area = area
-                    best_yunet_row = row
-                face_boxes_px.append(tight)
-                face_boxes_out.append(
-                    {
-                        "label": "face",
-                        "confidence": round(min(1.0, max(0.0, score)), 2),
-                        "x1": round(tx1 / w, 4),
-                        "y1": round(ty1 / h, 4),
-                        "x2": round(tx2 / w, 4),
-                        "y2": round(ty2 / h, 4),
-                    }
-                )
+        for _, score, tight, row in verified_candidates:
+            if any(_standard_iou(tight, prev) > 0.40 or _box_iou(tight, prev) > 0.65 for prev in face_boxes_px):
+                continue
+            tx1, ty1, tx2, ty2 = tight
+            if best_yunet_row is None:
+                best_yunet_row = row
+            face_boxes_px.append(tight)
+            face_boxes_out.append(
+                {
+                    "label": "face",
+                    "confidence": round(min(1.0, max(0.0, score)), 2),
+                    "x1": round(tx1 / w, 4),
+                    "y1": round(ty1 / h, 4),
+                    "x2": round(tx2 / w, 4),
+                    "y2": round(ty2 / h, 4),
+                }
+            )
 
-            if best_yunet_row is not None and self._is_lower_face_covered(work_img, best_yunet_row):
-                obscured_face = True
-                face_boxes_out.clear()
-                face_boxes_px.clear()
-                best_yunet_row = None
-
-        # Deteksi wajah tertutup/buram (YuNet skor rendah atau YOLO wajah) untuk memicu suara peringatan
-        if not face_boxes_out:
-            with self._infer_lock:
-                if self.yunet_low is not None:
-                    self.yunet_low.setInputSize((w, h))
-                    _, weak_faces = self.yunet_low.detect(work_img)
-                    if weak_faces is not None and len(weak_faces) > 0:
-                        obscured_face = True
-
-                face_yolo = self.face_yolo_model or (self.yolo_model if self.yolo_has_face_class else None)
-                if face_yolo is not None and self.yolo_has_face_class:
-                    preds = face_yolo.predict(work_img, conf=0.35, imgsz=640, verbose=False)[0]
-                    for box in preds.boxes:
-                        cls_id = int(box.cls[0])
-                        cls_name = str(face_yolo.names.get(cls_id, "")).lower()
-                        if "face" not in cls_name and "wajah" not in cls_name:
-                            continue
-                        conf = float(box.conf[0])
-                        if conf >= 0.45 and not obscured_face:
-                            x1, y1, x2, y2 = (float(v) for v in box.xyxy[0].tolist())
-                            face_boxes_px.append((x1, y1, x2, y2))
-                            face_boxes_out.append(
-                                {
-                                    "label": "face",
-                                    "confidence": round(conf, 2),
-                                    "x1": round(max(0.0, x1) / w, 4),
-                                    "y1": round(max(0.0, y1) / h, 4),
-                                    "x2": round(min(float(w), x2) / w, 4),
-                                    "y2": round(min(float(h), y2) / h, 4),
-                                }
-                            )
-                        else:
-                            obscured_face = True
+        if not face_boxes_out and weak_rows:
+            obscured_face = True
 
         return work_img, face_boxes_out, face_boxes_px, best_yunet_row, obscured_face
 
@@ -479,17 +795,30 @@ class VisionEngine:
             )
         return parse_indonesian_plate(ocr_res, face_boxes_px, w, h)
 
-    def extract_face_embedding(self, work_img: np.ndarray, yunet_row: Optional[np.ndarray], fallback_box: Optional[tuple[float, float, float, float]] = None) -> Optional[list[float]]:
+    def extract_face_embedding(
+        self,
+        work_img: np.ndarray,
+        yunet_row: Optional[np.ndarray],
+        fallback_box: Optional[tuple[float, float, float, float]] = None,
+        *,
+        allow_unaligned_fallback: bool = False,
+    ) -> Optional[list[float]]:
         """
         Menerapkan segmentasi fokus wajah agar background tidak memengaruhi fitur biometrik,
         lalu mengekstrak vektor embedding 128-D ter-normalisasi L2 via OpenCV SFace.
+        Secara default menolak ekstraksi tanpa landmark YuNet agar tangan/objek non-wajah
+        tidak pernah menghasilkan embedding biometrik palsu.
         """
         with self._infer_lock:
+            feat = None
             if yunet_row is not None:
-                seg_img = apply_face_segmentation(work_img, [yunet_row], bg_keep_alpha=0.15)
-                aligned = self.sface.alignCrop(seg_img, yunet_row)
-                feat = self.sface.feature(aligned).ravel().astype(np.float32)
-            elif fallback_box is not None:
+                try:
+                    seg_img = apply_face_segmentation(work_img, [yunet_row], bg_keep_alpha=0.15)
+                    aligned = self.sface.alignCrop(seg_img, yunet_row)
+                    feat = self.sface.feature(aligned).ravel().astype(np.float32)
+                except Exception:
+                    feat = None
+            if feat is None and allow_unaligned_fallback and fallback_box is not None:
                 x1, y1, x2, y2 = (int(round(v)) for v in fallback_box)
                 x1, y1 = max(0, x1), max(0, y1)
                 x2, y2 = min(work_img.shape[1], x2), min(work_img.shape[0], y2)
@@ -497,7 +826,7 @@ class VisionEngine:
                     return None
                 crop = cv2.resize(work_img[y1:y2, x1:x2], (112, 112), interpolation=cv2.INTER_AREA)
                 feat = self.sface.feature(crop).ravel().astype(np.float32)
-            else:
+            if feat is None:
                 return None
 
         norm = float(np.linalg.norm(feat))
@@ -574,10 +903,12 @@ class VisionEngine:
         with self._infer_lock:
             work_img, face_boxes, face_boxes_px, yunet_row, obscured_face = self._detect_faces_internal(target_img)
             plate_number, plate_box = self._detect_plate_internal(target_img, face_boxes_px, fast_mode=False)
+            if plate_number is None and work_img is not target_img:
+                plate_number, plate_box = self._detect_plate_internal(work_img, face_boxes_px, fast_mode=False)
 
             embedding = None
-            if face_boxes_px:
-                embedding = self.extract_face_embedding(work_img, yunet_row, face_boxes_px[0])
+            if face_boxes_px and yunet_row is not None:
+                embedding = self.extract_face_embedding(work_img, yunet_row)
 
         face_ok = len(face_boxes) > 0 and embedding is not None
         plate_ok = plate_number is not None
